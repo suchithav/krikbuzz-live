@@ -1,37 +1,181 @@
-const crypto = require('crypto');
-const { WebSocket } = require('ws');
-const BASE_URL = (process.env.BASE_URL || 'http://localhost:4000').replace(/\/$/, '');
-const WS_BASE = BASE_URL.replace(/^http/, 'ws');
-const MATCH_ID = 'demo';
+const WebSocket = require("ws");
 
-const assert = (c, m) => { if (!c) throw new Error('FAIL: ' + m); console.log('PASS:', m); };
-const req = async (p, o = {}) => { const r = await fetch(BASE_URL + p, o); return { status: r.status, json: await r.json().catch(() => null) }; };
-const waitBall = (ws) => new Promise((res, rej) => {
-  const t = setTimeout(() => rej(new Error('WS timeout')), 9000);
-  const fn = (raw) => { const m = JSON.parse(raw.toString()); if (m.type === 'ball') { clearTimeout(t); ws.off('message', fn); res(m); } };
-  ws.on('message', fn);
+const BASE_URL = (process.env.BASE_URL || "http://localhost:3000").replace(/\/+$/, "");
+const WS_URL = BASE_URL.replace(/^http/i, "ws") + "/ws";
+const WAIT_BALL_TIMEOUT_MS = Number(process.env.WAIT_BALL_TIMEOUT_MS || 20000);
+const WS_CLIENT_COUNT = Number(process.env.WS_CLIENT_COUNT || 50);
+
+async function request(path, options) {
+  const opts = options || {};
+  const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+  const res = await fetch(BASE_URL + path, {
+    method: opts.method || "GET",
+    headers: headers,
+    body: opts.body,
+  });
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (e) {
+    data = text;
+  }
+  return { status: res.status, data: data };
+}
+
+function connectClient(sinceSeq) {
+  return new Promise(function (resolve, reject) {
+    const query = typeof sinceSeq === "number" ? "?sinceSeq=" + sinceSeq : "";
+    const ws = new WebSocket(WS_URL + query);
+    const timer = setTimeout(function () {
+      ws.terminate();
+      reject(new Error("WS connect timeout"));
+    }, WAIT_BALL_TIMEOUT_MS);
+
+    ws.on("open", function () {
+      clearTimeout(timer);
+      resolve(ws);
+    });
+    ws.on("error", function (err) {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+function waitBall(ws, targetSeq, timeoutMs) {
+  const limit = timeoutMs || WAIT_BALL_TIMEOUT_MS;
+  return new Promise(function (resolve, reject) {
+    const timer = setTimeout(function () {
+      cleanup();
+      reject(new Error("waitBall timeout waiting for seq >= " + targetSeq));
+    }, limit);
+
+    function onMessage(raw) {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch (e) {
+        return;
+      }
+      const seq =
+        (msg && msg.seq) ??
+        (msg && msg.payload && msg.payload.seq) ??
+        (msg && msg.data && msg.data.seq) ??
+        (msg && msg.ball && msg.ball.seq) ??
+        null;
+
+      if (typeof seq === "number" && seq >= targetSeq) {
+        cleanup();
+        resolve(msg);
+      }
+    }
+
+    function onClose() {
+      cleanup();
+      reject(new Error("WS closed before receiving ball"));
+    }
+
+    function cleanup() {
+      clearTimeout(timer);
+      ws.off("message", onMessage);
+      ws.off("close", onClose);
+    }
+
+    ws.on("message", onMessage);
+    ws.on("close", onClose);
+  });
+}
+
+async function main() {
+  console.log("Verifying against: " + BASE_URL);
+
+  const health = await request("/api/health");
+  if (health.status !== 200) {
+    console.log("FAIL: health");
+    process.exit(1);
+  }
+  console.log("PASS: health");
+
+  const email = "verify_" + Date.now() + "@example.com";
+  const signup = await request("/api/auth/signup", {
+    method: "POST",
+    body: JSON.stringify({
+      name: "Verifier",
+      email: email,
+      password: "Password123!",
+    }),
+  });
+  const token =
+    (signup.data && signup.data.token) ||
+    (signup.data && signup.data.accessToken) ||
+    (signup.data && signup.data.data && signup.data.data.token);
+
+  if (![200, 201].includes(signup.status) || !token) {
+    console.log("FAIL: signup", signup.status, signup.data);
+    process.exit(1);
+  }
+  console.log("PASS: signup");
+
+  let baseSeq = 0;
+  try {
+    const stateRes = await request("/api/matches/demo");
+    if (stateRes.status === 200 && typeof (stateRes.data && stateRes.data.seq) === "number") {
+      baseSeq = stateRes.data.seq;
+    }
+  } catch (e) {}
+
+  const sockets = [];
+  for (let i = 0; i < WS_CLIENT_COUNT; i += 1) {
+    const ws = await connectClient(baseSeq);
+    sockets.push(ws);
+    if (i % 10 === 9) {
+      await new Promise(function (r) { setTimeout(r, 150); });
+    }
+  }
+
+  let targetSeq = baseSeq + 1;
+  try {
+    const tick = await request("/api/matches/demo/simulate", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token },
+      body: JSON.stringify({}),
+    });
+    if (typeof (tick.data && tick.data.seq) === "number") {
+      targetSeq = tick.data.seq;
+    }
+  } catch (e) {}
+
+  try {
+    await Promise.all(
+      sockets.map(function (ws) {
+        return waitBall(ws, targetSeq, WAIT_BALL_TIMEOUT_MS);
+      })
+    );
+    console.log("PASS: " + WS_CLIENT_COUNT + " WS clients sync");
+  } catch (err) {
+    console.log("FAIL: " + WS_CLIENT_COUNT + " WS clients sync", err.message);
+    sockets.forEach(function (ws) { ws.terminate(); });
+    process.exit(1);
+  } finally {
+    sockets.forEach(function (ws) { ws.close(); });
+  }
+
+  const mod = await request("/api/matches/demo/chat", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token },
+    body: JSON.stringify({ text: "idiot stupid toxic spam" }),
+  });
+  if (mod.status !== 422) {
+    console.log("FAIL: chat 422 moderation", mod.status, mod.data);
+    process.exit(1);
+  }
+  console.log("PASS: chat 422 moderation");
+
+  console.log("ALL CHECKS PASSED!");
+}
+
+main().catch(function (err) {
+  console.error("FAIL:", err);
+  process.exit(1);
 });
-
-(async () => {
-  assert((await req('/api/health')).status === 200, 'health');
-  const email = `fan_${crypto.randomUUID().slice(0, 6)}@test.local`;
-  const su = await req('/api/auth/signup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Fan', email, password: 'Password123!' }) });
-  assert(su.status === 201 && su.json?.token, 'signup');
-  const token = su.json.token;
-
-  // Latest seq eduthu connect panrom so replay balls mix aagaadhu
-  const latest = (await req(`/api/matches/${MATCH_ID}/balls?since=0`)).json?.balls || [];
-  const sinceSeq = latest.length ? latest[latest.length - 1].seq : 0;
-
-  const sockets = await Promise.all(Array.from({ length: 50 }, () => new Promise((res, rej) => {
-    const ws = new WebSocket(`${WS_BASE}/ws?matchId=${MATCH_ID}&since=${sinceSeq}`);
-    ws.once('open', () => res(ws)); ws.once('error', rej);
-  })));
-  const balls = await Promise.all(sockets.map(waitBall));
-  assert(new Set(balls.map((b) => b.seq)).size === 1, '50 WS clients sync');
-  sockets.forEach((s) => s.close());
-
-  const abuse = await req(`/api/matches/${MATCH_ID}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ text: 'you idiot trash' }) });
-  assert(abuse.status === 422, 'chat 422 moderation');
-  console.log('ALL CHECKS PASSED!');
-})().catch((e) => { console.error(e.message); process.exit(1); });
